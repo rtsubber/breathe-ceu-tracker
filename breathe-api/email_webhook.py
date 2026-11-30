@@ -24,6 +24,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from database import SessionLocal, get_db
 from models import User, CEU, UserEmailAlias
+from auth import get_current_user
 from email_parser import parse_resend_inbound, save_attachments, parse_ceu_email
 from datetime import datetime, date as date_type
 
@@ -410,20 +411,26 @@ async def ceu_email_webhook_structured(
 
 
 @router.post("/aliases", response_model=AliasOut)
-def create_email_alias(payload: AliasCreate, db: SessionLocal = Depends(get_db)):
-    """Create an email alias for a user."""
-    user = db.query(User).filter(User.id == payload.user_id).first()
-    if not user:
-        raise HTTPException(status_code=404, detail="User not found")
+def create_email_alias(
+    payload: AliasCreate,
+    current_user: User = Depends(get_current_user),
+    db: SessionLocal = Depends(get_db),
+):
+    """Create an email alias for the authenticated user only."""
+    if payload.user_id != current_user.id:
+        raise HTTPException(status_code=403, detail="Cannot create an alias for another user")
 
     alias = payload.email_alias.strip().lower()
+    if not alias or "@" not in alias:
+        raise HTTPException(status_code=400, detail="A valid email alias is required")
+
     existing = db.query(UserEmailAlias).filter(
         UserEmailAlias.email_alias == alias
     ).first()
     if existing:
         raise HTTPException(status_code=409, detail="Alias already exists")
 
-    record = UserEmailAlias(user_id=payload.user_id, email_alias=alias)
+    record = UserEmailAlias(user_id=current_user.id, email_alias=alias)
     db.add(record)
     db.commit()
     db.refresh(record)
@@ -431,15 +438,26 @@ def create_email_alias(payload: AliasCreate, db: SessionLocal = Depends(get_db))
 
 
 @router.get("/aliases", response_model=list[AliasOut])
-def list_aliases(db: SessionLocal = Depends(get_db)):
-    """List all email aliases."""
-    return db.query(UserEmailAlias).all()
+def list_aliases(
+    current_user: User = Depends(get_current_user),
+    db: SessionLocal = Depends(get_db),
+):
+    """List email aliases for the authenticated user."""
+    return db.query(UserEmailAlias).filter(
+        UserEmailAlias.user_id == current_user.id
+    ).all()
 
 
 @router.get("/aliases/{user_id}", response_model=list[AliasOut])
-def get_user_aliases(user_id: int, db: SessionLocal = Depends(get_db)):
-    """Get email aliases for a specific user."""
-    return db.query(UserEmailAlias).filter(UserEmailAlias.user_id == user_id).all()
+def get_user_aliases(
+    user_id: int,
+    current_user: User = Depends(get_current_user),
+    db: SessionLocal = Depends(get_db),
+):
+    """Get email aliases for the authenticated user. Other user ids are rejected."""
+    if user_id != current_user.id:
+        raise HTTPException(status_code=403, detail="Cannot read another user's aliases")
+    return db.query(UserEmailAlias).filter(UserEmailAlias.user_id == current_user.id).all()
 
 
 def generate_alias_email(name: str) -> str:

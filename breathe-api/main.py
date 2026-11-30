@@ -6,6 +6,7 @@ import os
 import sys
 import time
 import uuid
+import hmac
 import logging
 from collections import defaultdict, deque
 
@@ -1129,22 +1130,20 @@ def import_aarc(
     "/api/import/aarc/preview",
     response_model=AARCPreviewResponse,
     tags=["Import"],
-    summary="Preview AARC courses (mock or real)",
+    summary="Preview AARC courses (mock only)",
     description=(
-        "Returns a preview of AARC courses available for import. "
-        "Without credentials, returns mock data. Pass email/password as query params "
-        "to attempt a real AARC scrape."
+        "Returns mock AARC courses for preview. "
+        "Real credentials must be sent to POST /api/import/aarc so the password "
+        "never lands in a query string, proxy log, or browser history."
     ),
 )
 def preview_aarc(
-    email: Optional[str] = Query(None, description="AARC account email"),
-    password: Optional[str] = Query(None, description="AARC account password"),
-    use_mock: bool = Query(True, description="Fall back to mock if scrape fails"),
+    use_mock: bool = Query(True, description="Ignored. GET never accepts credentials."),
     current_user: User = Depends(get_current_user),
     db: SessionLocal = Depends(get_db),
 ):
-    """Preview AARC import — GET version for frontend convenience (authenticated)."""
-    payload = AARCImportRequest(email=email, password=password, use_mock=use_mock)
+    """Preview AARC import. Credentials are rejected on GET."""
+    payload = AARCImportRequest(email=None, password=None, use_mock=True)
     return import_aarc(payload, current_user, db)
 
 
@@ -1376,6 +1375,19 @@ async def stripe_webhook(request: Request, db: SessionLocal = Depends(get_db)):
             sub.status = status
             if current_period_end:
                 sub.current_period_end = datetime.utcfromtimestamp(current_period_end)
+                period_end = datetime.utcfromtimestamp(current_period_end)
+            else:
+                period_end = None
+            user = db.query(User).filter(User.id == sub.user_id).first()
+            if user:
+                if status in ("past_due", "unpaid", "canceled", "incomplete_expired"):
+                    user.subscription_status = "past_due" if status in ("past_due", "unpaid") else "canceled"
+                    user.subscription_tier = "free"
+                elif status in ("active", "trialing"):
+                    user.subscription_status = "active"
+                    user.subscription_tier = sub.tier or user.subscription_tier
+                if period_end:
+                    user.subscription_expires = period_end
             db.commit()
 
     elif event_type == "customer.subscription.deleted":
@@ -1427,25 +1439,24 @@ def cancel_subscription(current_user: User = Depends(get_current_user), db: Sess
             # Log but don't fail — we still update local state
             pass
 
-    # Update local state
-    user.subscription_status = "canceled"
-    if user.subscription_expires:
-        # Will downgrade at expiry
-        pass
-    else:
-        # No expiry info — downgrade now
-        user.subscription_tier = "free"
+    # Keep Pro until the paid period ends. Stripe is the source of truth for the date.
+    user.subscription_status = "canceling"
 
-    # Update subscription record
     sub = db.query(Subscription).filter(
         Subscription.user_id == current_user.id,
         Subscription.status == "active",
     ).first()
     if sub:
-        sub.status = "canceled"
+        if sub.current_period_end and not user.subscription_expires:
+            user.subscription_expires = sub.current_period_end
+        # Leave the row active until the subscription.deleted webhook arrives.
 
     db.commit()
-    return {"success": True, "message": "Subscription canceled. You'll be downgraded to Free at period end."}
+    return {
+        "success": True,
+        "message": "Subscription set to cancel at period end. Pro stays active until then.",
+        "subscription_expires": user.subscription_expires.isoformat() if user.subscription_expires else None,
+    }
 
 
 # ─── SMS Reminder Endpoint (Pro feature) ───────────────────────
@@ -1457,6 +1468,17 @@ def send_sms_reminder(payload: SMSReminderRequest, current_user: User = Depends(
     user_id = user.id
 
     require_pro(user, "sms_reminders")
+
+    phone = (payload.phone or "").strip()
+    if not phone.startswith("+") or not phone[1:].isdigit() or not (8 <= len(phone) <= 16):
+        raise HTTPException(status_code=400, detail="Phone must be E.164, like +15125551212")
+
+    now = time.time()
+    sms_key = f"sms:{user.id}"
+    recent_sms = [t for t in _login_failures[sms_key] if now - t < 3600]
+    if len(recent_sms) >= 3:
+        raise HTTPException(status_code=429, detail="SMS limit reached. Try again later.")
+    _login_failures[sms_key] = recent_sms + [now]
 
     # Twilio credentials from env
     twilio_sid = os.environ.get("TWILIO_ACCOUNT_SID")
@@ -1505,7 +1527,14 @@ def send_email_alert(payload: dict, current_user: User = Depends(get_current_use
     require_pro(user, "email_alerts")
 
     alert_type = payload.get("alert_type", "deadline_approaching")
-    recipient = payload.get("email", user.email)
+    # Never relay to an address the client picks. Alerts go to the account email only.
+    recipient = user.email
+    now = time.time()
+    email_key = f"emailalert:{user.id}"
+    recent_email = [t for t in _login_failures[email_key] if now - t < 3600]
+    if len(recent_email) >= 5:
+        raise HTTPException(status_code=429, detail="Email alert limit reached. Try again later.")
+    _login_failures[email_key] = recent_email + [now]
     license_state = payload.get("license_state", "")
     license_expiry = payload.get("license_expiry", "")
     ceus_completed = payload.get("ceus_completed", 0)
@@ -1622,7 +1651,7 @@ def send_deadline_alerts_cron(api_key: str = Query(None)):
     Call via cron: curl -s 'http://localhost:8000/api/admin/send-deadline-alerts?api_key=...'
     """
     ADMIN_KEY = os.environ.get("BREATHE_ADMIN_KEY", "")
-    if ADMIN_KEY and api_key != ADMIN_KEY:
+    if not ADMIN_KEY or not api_key or not hmac.compare_digest(api_key, ADMIN_KEY):
         raise HTTPException(status_code=403, detail="Invalid admin key")
 
     from datetime import date, timedelta
@@ -2067,12 +2096,21 @@ def _run_nbrc_scrape_async(job_id: str, email: str, password: str, user_id: int)
             finally:
                 db.close()
             
-            _nbrc_scrape_jobs[job_id] = {"status": "done", "result": result, "error": None, "ts": time.time()}
+            _nbrc_scrape_jobs[job_id] = {
+                "status": "done", "result": result, "error": None,
+                "ts": time.time(), "user_id": user_id,
+            }
         else:
-            _nbrc_scrape_jobs[job_id] = {"status": "error", "result": None, "error": result.get("error", "Scrape failed"), "ts": time.time()}
+            _nbrc_scrape_jobs[job_id] = {
+                "status": "error", "result": None, "error": "NBRC lookup failed",
+                "ts": time.time(), "user_id": user_id,
+            }
     except Exception as e:
         logger.error("Async NBRC scrape failed: %s", e)
-        _nbrc_scrape_jobs[job_id] = {"status": "error", "result": None, "error": str(e), "ts": time.time()}
+        _nbrc_scrape_jobs[job_id] = {
+            "status": "error", "result": None, "error": "NBRC lookup failed",
+            "ts": time.time(), "user_id": user_id,
+        }
 
 
 def _save_nbrc_scrape_result(result, current_user, db):
@@ -2141,7 +2179,13 @@ def scrape_nbrc_async(payload: dict, current_user: User = Depends(get_current_us
         raise HTTPException(status_code=400, detail="Email and password required")
     
     job_id = str(uuid.uuid4())
-    _nbrc_scrape_jobs[job_id] = {"status": "pending", "result": None, "error": None, "ts": time.time()}
+    _nbrc_scrape_jobs[job_id] = {
+        "status": "pending",
+        "result": None,
+        "error": None,
+        "ts": time.time(),
+        "user_id": current_user.id,
+    }
     
     thread = threading.Thread(
         target=_run_nbrc_scrape_async,
@@ -2163,10 +2207,18 @@ def scrape_nbrc_status(job_id: str, current_user: User = Depends(get_current_use
         del _nbrc_scrape_jobs[k]
     
     job = _nbrc_scrape_jobs.get(job_id)
-    if not job:
+    if not job or job.get("user_id") != current_user.id:
         raise HTTPException(status_code=404, detail="Job not found or expired")
-    
-    return job
+
+    # Never return the owner id, and strip credential-shaped fields from the scrape payload.
+    safe = {k: v for k, v in job.items() if k != "user_id"}
+    result = safe.get("result")
+    if isinstance(result, dict):
+        safe["result"] = {
+            k: v for k, v in result.items()
+            if k.lower() not in {"password", "email", "token", "cookie", "cookies"}
+        }
+    return safe
 
 @app.post("/api/nbrc/credentials", response_model=NBRCCredentialOut, tags=["NBRC"])
 def add_nbrc_credential(payload: NBRCCredentialCreate, current_user: User = Depends(get_current_user), db: SessionLocal = Depends(get_db)):
