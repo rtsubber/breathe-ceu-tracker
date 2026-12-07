@@ -2,6 +2,7 @@
 
 RT CEU + Competency Tracker API backend for clickable demo prototype.
 """
+import json
 import os
 import sys
 import time
@@ -1678,9 +1679,28 @@ def send_deadline_alerts_cron(api_key: str = Query(None)):
         expiry = date.fromisoformat(u["expiry_date"])
         days_until = (expiry - today).days
 
-        # Check if we're in an alert window
-        if days_until not in alert_windows:
+        # Check if we're in an alert window, or already expired (never silently skip)
+        if days_until not in alert_windows and days_until >= 0:
             continue
+
+        # Dedupe: skip if an alert was already sent for this user+license at or past this window
+        if days_until in alert_windows:
+            sent_marker = conn.execute(
+                "SELECT 1 FROM audit_logs WHERE user_id = ? AND action = 'deadline_alert' "
+                "AND entity_type = 'license' AND entity_id = ? AND details LIKE ?",
+                (u["id"], u["license_id"], f'%"days":{max(days_until, 0)}%')
+            ).fetchone()
+            if sent_marker:
+                continue
+        elif days_until < 0:
+            # Expired: re-alert at most every 7 days
+            sent_marker = conn.execute(
+                "SELECT 1 FROM audit_logs WHERE user_id = ? AND action = 'deadline_alert' "
+                "AND entity_type = 'license' AND entity_id = ? AND created_at >= datetime('now', '-7 days')",
+                (u["id"], u["license_id"])
+            ).fetchone()
+            if sent_marker:
+                continue
 
         # Count completed CEUs for this license's cycle
         cycle_start = expiry - timedelta(days=365 * 2)  # approximate cycle
@@ -1693,6 +1713,8 @@ def send_deadline_alerts_cron(api_key: str = Query(None)):
         ceus_remaining = max(0, ceus_required - ceus_completed)
 
         alert_type = "renewal_warning" if days_until <= 30 else "deadline_approaching"
+        if days_until < 0:
+            alert_type = "license_overdue"
 
         try:
             # Call the email alert logic directly
@@ -1701,16 +1723,18 @@ def send_deadline_alerts_cron(api_key: str = Query(None)):
                 errors += 1
                 continue
 
-            if days_until <= 30:
+            if days_until < 0:
+                subject = f"🚨 Breathe: Your {u['state']} RT license EXPIRED {abs(days_until)} days ago"
+            elif days_until <= 30:
                 subject = f"⏰ Breathe: Your {u['state']} RT license expires in {days_until} days"
             else:
                 subject = f"📢 Breathe: CEU deadline approaching for {u['state']} ({days_until} days)"
 
             html_body = f"""
             <div style="font-family: sans-serif; max-width: 560px; margin: 0 auto;">
-                <h2 style="color: #003e54;">{"⏰ License Renewal Warning" if days_until <= 30 else "📢 CEU Deadline Approaching"}</h2>
+                <h2 style="color: {'#dc3545' if days_until < 0 else '#003e54'};">{"🚨 LICENSE EXPIRED" if days_until < 0 else ("⏰ License Renewal Warning" if days_until <= 30 else "📢 CEU Deadline Approaching")}</h2>
                 <p>Hi {u["name"]},</p>
-                <p>Your <strong>{u["state"]} {u["license_type"]} license</strong> expires on <strong>{u["expiry_date"]}</strong> — that's <strong>{days_until} days</strong> from now.</p>
+                <p>{f"Your <strong>{u['state']} {u['license_type']} license</strong> EXPIRED on <strong>{u['expiry_date']}</strong> — that was <strong>{abs(days_until)} days ago.</strong> You cannot work with an expired license." if days_until < 0 else f"Your <strong>{u['state']} {u['license_type']} license</strong> expires on <strong>{u['expiry_date']}</strong> — that's <strong>{days_until} days</strong> from now."}</p>
                 <table style="border-collapse: collapse; margin: 16px 0;">
                     <tr><td style="padding: 8px 16px; background: #f0f0f0;">Completed</td><td style="padding: 8px 16px;">{ceus_completed} CEUs</td></tr>
                     <tr><td style="padding: 8px 16px; background: #f0f0f0;">Required</td><td style="padding: 8px 16px;">{ceus_required} CEUs</td></tr>
@@ -1722,7 +1746,19 @@ def send_deadline_alerts_cron(api_key: str = Query(None)):
                 <p style="color: #999; font-size: 12px;">Breathe — CEU Tracker for Respiratory Therapists<br>breathe.sublettlabs.com</p>
             </div>
             """
-            text_body = f"Hi {u['name']},\n\nYour {u['state']} {u['license_type']} license expires {u['expiry_date']} ({days_until} days).\n\nCEU Progress:\n- Completed: {ceus_completed}\n- Required: {ceus_required}\n- Remaining: {ceus_remaining}\n\n{'You still need ' + str(ceus_remaining) + ' more CEUs. Do not wait!' if ceus_remaining > 0 else 'You have met your CEU requirement. Ready to renew!'}\n\nhttps://breathe.sublettlabs.com\n\nBreathe — CEU Tracker for Respiratory Therapists"
+            text_body = (f"Hi {u['name']},\n\n"
+                         + (f"URGENT: Your {u['state']} {u['license_type']} license EXPIRED {abs(days_until)} days ago ({u['expiry_date']}). You cannot work with an expired license.\n\n" if days_until < 0 else f"Your {u['state']} {u['license_type']} license expires {u['expiry_date']} ({days_until} days).\n\n")
+                         + f"CEU Progress:\n- Completed: {ceus_completed}\n- Required: {ceus_required}\n- Remaining: {ceus_remaining}\n\n"
+                         + (f"You still need {ceus_remaining} more CEUs. Do not wait!" if ceus_remaining > 0 else "You have met your CEU requirement. Ready to renew!")
+                         + "\n\nhttps://breathe.sublettlabs.com\n\nBreathe — CEU Tracker for Respiratory Therapists")
+
+            # Record this alert so the window doesn't re-send daily
+            conn.execute(
+                "INSERT INTO audit_logs (user_id, action, entity_type, entity_id, details, created_at) "
+                "VALUES (?, 'deadline_alert', 'license', ?, ?, datetime('now'))",
+                (u["id"], u["license_id"], json.dumps({"days": max(days_until, 0), "type": alert_type}))
+            )
+            conn.commit()
 
             import requests as req
             resp = req.post(
